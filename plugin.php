@@ -21,7 +21,7 @@ license: gpl2
 /**
  * Custom exception for honeypot detection - silently handled
  */
-class Djebel_Simple_Newsletter_Honeypot_Exception extends Exception
+class Djebel_Contact_Form_Honeypot_Exception extends Exception
 {
     // This exception is intentionally silent - no message needed
 }
@@ -33,7 +33,7 @@ class Djebel_Contact_Form
     private $file = '';
     public function __construct()
     {
-        $file = Dj_App_Util::getCorePrivateDataDir() . '/plugins/djebel-simple-newsletter/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
+        $file = Dj_App_Util::getCorePrivateDataDir() . '/plugins/djebel-contact-form/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
 
         $replace_str = [
             '{YYYY}' => date('Y'),
@@ -45,7 +45,13 @@ class Djebel_Contact_Form
         $this->setFile($file);
 
         $shortcode_obj = Dj_App_Shortcode::getInstance();
-        $shortcode_obj->addShortcode('djebel-simple-newsletter', [ $this, 'renderForm' ] );
+        $shortcode_obj->addShortcode('djebel_contact_form', [ $this, 'renderForm' ] );
+
+        // Add honeypot via hook
+        Dj_App_Hooks::addAction('app.plugin.contact_form.form_start', [ $this, 'renderHoneypot' ]);
+        
+        // Add honeypot validation via hook
+        Dj_App_Hooks::addAction('app.plugin.contact_form.validate_data', [ $this, 'validateHoneypot' ]);
 
 //        Dj_App_Hooks::addAction( 'app.page.body.start', [ $obj, 'renderForm' ] );
     }
@@ -59,8 +65,10 @@ class Djebel_Contact_Form
     {
         $msg = '';
         $req_obj = Dj_App_Request::getInstance();
-        $email = $req_obj->get('simple_newsletter_email');
+        $email = $req_obj->get('contact_email');
+        $message = $req_obj->get('contact_message');
         $email_enc = $req_obj->encode($email);
+        $message_enc = $req_obj->encode($message);
 
         $title = empty($params['title']) ? '' : trim($params['title']);
         $cta_text = empty($params['cta_text']) ? '' : trim($params['cta_text']);
@@ -74,17 +82,8 @@ class Djebel_Contact_Form
             $agree_text = Djebel_App_HTML::encodeEntities($agree_text);
         }
 
-        if ($req_obj->isPost('simple_newsletter_email')) {
+        if ($req_obj->isPost('contact_email')) {
             try {
-                // Honeypot spam detection
-                $honeypot_website = $req_obj->get('djebel_simple_newsletter_website');
-                $honeypot_phone = $req_obj->get('djebel_simple_newsletter_phone');
-                
-                // If either honeypot field is filled, it's spam - throw ignorable exception
-                if (!empty($honeypot_website) || !empty($honeypot_phone)) {
-                    throw new Djebel_Simple_Newsletter_Honeypot_Exception();
-                }
-
                 // Normal validation for legitimate submissions
                 if (empty($email)) {
                     throw new Dj_App_Exception('Please enter your email');
@@ -92,43 +91,51 @@ class Djebel_Contact_Form
                     throw new Dj_App_Exception('Invalid email');
                 }
 
-                $simple_newsletter_gdpr_accept = $req_obj->simple_newsletter_gdpr_accept;
+                if (empty($message)) {
+                    throw new Dj_App_Exception('Please enter a message');
+                }
 
-                if ($render_agree && empty($simple_newsletter_gdpr_accept)) {
-                    throw new Dj_App_Exception('Please agree to be notified');
+                $contact_gdpr_accept = $req_obj->contact_gdpr_accept;
+
+                if ($render_agree && empty($contact_gdpr_accept)) {
+                    throw new Dj_App_Exception('Please agree to be contacted');
                 }
 
                 $data = [
                     'email' => $email,
+                    'message' => $message,
                 ];
 
                 $ctx = [];
                 $ctx['data'] = $data;
-                Dj_App_Hooks::doAction( 'app.plugin.simple_newsletter.validate_data', $ctx );
+                Dj_App_Hooks::doAction( 'app.plugin.contact_form.validate_data', $ctx );
 
                 $data = [];
                 $data['email'] = $email;
+                $data['message'] = $message;
                 $data['creation_date'] = date('r');
                 $data['user_agent'] = $req_obj->getUserAgent();
                 $data['ip'] = empty($_SERVER['REMOTE_ADDR']) ? '' : $_SERVER['REMOTE_ADDR'];
 
-                $data = Dj_App_Hooks::applyFilter( 'app.plugin.simple_newsletter.data', $data );
+                $data = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.data', $data );
 
                 // save this in csv using php csv
                 $file = $this->getFile();
                 $res = $this->writeCsv($file, $data);
 
                 if ($res->isError()) {
-                    throw new Dj_App_Exception('Failed to subscribe. Please try again later');
+                    throw new Dj_App_Exception('Failed to send message. Please try again later');
                 }
 
                 $email_enc = ''; // no need to show it again
-                $msg = 'Done';
+                $message_enc = '';
+                $msg = 'Message sent successfully!';
                 $msg = Dj_App_Util::msg($msg, Dj_App_Util::MSG_SUCCESS);
-            } catch (Djebel_Simple_Newsletter_Honeypot_Exception $e) {
+            } catch (Djebel_Contact_Form_Honeypot_Exception $e) {
                 // Honeypot detected - return fake success without saving data
                 $email_enc = '';
-                $msg = 'Done';
+                $message_enc = '';
+                $msg = 'Message sent successfully!';
                 $msg = Dj_App_Util::msg($msg, Dj_App_Util::MSG_SUCCESS);
             } catch (Exception $e) {
                 $msg = $e->getMessage();
@@ -137,8 +144,8 @@ class Djebel_Contact_Form
         }
         ?>
         <style>
-        /* Newsletter Plugin Optional Field Styles */
-        .djebel-simple-newsletter-optional-field {
+        /* Contact Form Optional Field Styles */
+        .djebel-contact-form-optional-field {
             position: absolute;
             left: -9999px;
             top: -9999px;
@@ -148,7 +155,7 @@ class Djebel_Contact_Form
             opacity: 0;
             pointer-events: none;
         }
-        .djebel-simple-newsletter-optional-field input {
+        .djebel-contact-form-optional-field input {
             position: absolute;
             left: -9999px;
             top: -9999px;
@@ -161,78 +168,109 @@ class Djebel_Contact_Form
         </style>
         
         <?php if (!empty($title)) { ?>
-            <h3 class="djebel-simple-newsletter-title"><?php echo Djebel_App_HTML::encodeEntities($title); ?></h3>
+            <h3 class="djebel-contact-form-title"><?php echo Djebel_App_HTML::encodeEntities($title); ?></h3>
         <?php } ?>
         
-        <div class="djebel-simple-newsletter-msg"><?php echo $msg; ?></div>
+        <div class="djebel-contact-form-msg"><?php echo $msg; ?></div>
 
-        <form id="djebel-simple-newsletter-form" class="djebel-simple-newsletter-form" method="post" action="">
+        <form id="djebel-contact-form-form" class="djebel-contact-form-form" method="post" action="">
             <?php if (!empty($cta_text)) { ?>
-                <div class="djebel-simple-newsletter-cta"><?php echo Djebel_App_HTML::encodeEntities($cta_text); ?></div>
+                <div class="djebel-contact-form-cta"><?php echo Djebel_App_HTML::encodeEntities($cta_text); ?></div>
             <?php } ?>
             
-            <?php Dj_App_Hooks::doAction( 'app.plugin.simple_newsletter.form_start' ); ?>
+            <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.form_start' ); ?>
             
-            <input type="hidden"
-                   name="djebel_simple_newsletter_website" 
-                   value="" 
-                   tabindex="-1" 
-                   autocomplete="off" />
             
-            <div class="djebel-simple-newsletter-optional-field">
-                <input type="text" 
-                       name="djebel_simple_newsletter_phone" 
-                       value="" 
-                       tabindex="-1" 
-                       autocomplete="off" 
-                       placeholder="Phone number (optional)" />
-            </div>
-            
-            <div class="newsletter-input-group">
+            <div class="contact-input-group">
                 <input type="email" 
-                       id="email" 
-                       name="simple_newsletter_email" 
+                       id="contact_email" 
+                       name="contact_email" 
                        value="<?php echo $email_enc; ?>"
                        <?php echo $auto_focus ? 'autofocus="autofocus"' : ''; ?>
                        placeholder="Enter your email address" 
                        required="required" 
-                       class="newsletter-email-input" />
+                       class="contact-email-input" />
+                
+                <textarea id="contact_message" 
+                          name="contact_message" 
+                          placeholder="Enter your message"
+                          required="required" 
+                          rows="6"
+                          class="contact-message-textarea"><?php echo $message_enc; ?></textarea>
+                
+                <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.before_submit' ); ?>
                 
                 <button type="submit" 
-                        name="simple_newsletter_submit" 
-                        class="newsletter-submit-btn">
-                    Subscribe
+                        name="contact_submit" 
+                        class="contact-submit-btn">
+                    Send Message
                 </button>
             </div>
 
             <?php if ($render_agree) { ?>
-                <div class="newsletter-agree-section">
-                    <label class="newsletter-checkbox-label">
+                <div class="contact-agree-section">
+                    <label class="contact-checkbox-label">
                         <input type="checkbox" 
-                               name="simple_newsletter_gdpr_accept" 
+                               name="contact_gdpr_accept" 
                                value="1" 
                                required="required" 
-                               class="newsletter-checkbox" />
-                        <span class="newsletter-agree-text"><?php echo $agree_text; ?></span>
+                               class="contact-checkbox" />
+                        <span class="contact-agree-text"><?php echo $agree_text; ?></span>
                     </label>
                 </div>
             <?php } ?>
             
-            <?php Dj_App_Hooks::doAction( 'app.plugin.simple_newsletter.form_end' ); ?>
+            <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.form_end' ); ?>
         </form>
         <?php
+    }
+
+    /**
+     * Render honeypot fields via hook
+     */
+    public function renderHoneypot()
+    {
+        ?>
+        <input type="text"
+               name="first_name_999" 
+               value="" 
+               style="position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;"
+               tabindex="-1" 
+               autocomplete="off" />
+        
+        <input type="hidden"
+               name="last_name_999" 
+               value="name" />
+        <?php
+    }
+
+    /**
+     * Validate honeypot fields via hook
+     * @param array $ctx
+     * @throws Djebel_Contact_Form_Honeypot_Exception
+     */
+    public function validateHoneypot($ctx)
+    {
+        $req_obj = Dj_App_Request::getInstance();
+        $first_name_999 = $req_obj->get('first_name_999');
+        $last_name_999 = $req_obj->get('last_name_999');
+        
+        // SPAM if first_name_999 is filled OR last_name_999 is changed from default
+        if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 !== 'name')) {
+            throw new Djebel_Contact_Form_Honeypot_Exception();
+        }
     }
 
     public function getFile(): string
     {
         $file = $this->file;
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.simple_newsletter.file', $file );
+        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.file', $file );
         return $file;
     }
 
     public function setFile(string $file): void
     {
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.simple_newsletter.set_file', $file );
+        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.set_file', $file );
         $this->file = $file;
     }
 
