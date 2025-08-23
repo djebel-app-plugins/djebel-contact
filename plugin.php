@@ -18,6 +18,7 @@ license: gpl2
 */
 
 
+
 /**
  * Custom exception for honeypot detection - silently handled
  */
@@ -33,6 +34,15 @@ class Djebel_Contact_Form
     private $file = '';
     public function __construct()
     {
+        // Only register core init - hooks will be registered later
+        Dj_App_Hooks::addAction('app.core.init', [ $this, 'init' ]);
+    }
+
+    public function init()
+    {
+        // Load PHPMailer only when plugin actually runs
+        require_once __DIR__ . '/vendor/autoload.php';
+
         $file = Dj_App_Util::getCorePrivateDataDir() . '/plugins/djebel-contact-form/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
 
         $replace_str = [
@@ -52,8 +62,12 @@ class Djebel_Contact_Form
         
         // Add honeypot validation via hook
         Dj_App_Hooks::addAction('app.plugin.contact_form.validate_data', [ $this, 'validateHoneypot' ]);
-
-//        Dj_App_Hooks::addAction( 'app.page.body.start', [ $obj, 'renderForm' ] );
+        
+        // Add CSV saving via hook
+        Dj_App_Hooks::addAction('app.plugin.contact_form.message_processed', [ $this, 'saveToCSV' ]);
+        
+        // Add email sending after successful submission
+        Dj_App_Hooks::addAction('app.plugin.contact_form.message_processed', [ $this, 'sendEmailNotification' ]);
     }
 
     /**
@@ -119,13 +133,13 @@ class Djebel_Contact_Form
 
                 $data = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.data', $data );
 
-                // save this in csv using php csv
-                $file = $this->getFile();
-                $res = $this->writeCsv($file, $data);
-
-                if ($res->isError()) {
-                    throw new Dj_App_Exception('Failed to send message. Please try again later');
-                }
+                // Trigger message processed hook for saving and other actions
+                $message_ctx = [
+                    'email' => $email,
+                    'message' => $message,
+                    'data' => $data
+                ];
+                Dj_App_Hooks::doAction('app.plugin.contact_form.message_processed', $message_ctx);
 
                 $email_enc = ''; // no need to show it again
                 $message_enc = '';
@@ -231,12 +245,23 @@ class Djebel_Contact_Form
     public function renderHoneypot()
     {
         ?>
-        <input type="text"
-               name="first_name_999" 
-               value="" 
-               style="position:absolute;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;"
-               tabindex="-1" 
-               autocomplete="off" />
+        <style>
+        .contact-form-optional { 
+            position: relative; 
+            height: 0; 
+            overflow: hidden; 
+            margin: 0; 
+            padding: 0; 
+        }
+        </style>
+        
+        <div class="contact-form-optional">
+            <input type="text"
+                   name="first_name_999" 
+                   value="" 
+                   tabindex="-1" 
+                   autocomplete="new-password" />
+        </div>
         
         <input type="hidden"
                name="last_name_999" 
@@ -331,6 +356,96 @@ class Djebel_Contact_Form
             }
 
             $res_obj->exec_time = Dj_App_Util::time( __METHOD__ );
+        }
+
+        return $res_obj;
+    }
+
+    /**
+     * Save message to CSV via hook
+     * @param array $ctx
+     */
+    public function saveToCSV($ctx)
+    {
+        if (empty($ctx['data'])) {
+            return;
+        }
+
+        $file = $this->getFile();
+        $res = $this->writeCsv($file, $ctx['data']);
+
+        if ($res->isError()) {
+            error_log('Contact form CSV save failed: ' . $res->msg);
+        }
+    }
+
+    /**
+     * Email notification hook handler
+     * @param array $ctx
+     */
+    public function sendEmailNotification($ctx)
+    {
+        if (empty($ctx['email']) || empty($ctx['message'])) {
+            return;
+        }
+
+        $email_res = $this->sendEmail($ctx['email'], $ctx['message']);
+        
+        if ($email_res->isError()) {
+            // Log error but don't fail - message is saved
+            error_log('Contact form email failed: ' . $email_res->msg);
+        }
+    }
+
+    /**
+     * Send email using PHPMailer
+     * @param string $from_email
+     * @param string $message
+     * @return Dj_App_Result
+     */
+    public function sendEmail($from_email, $message)
+    {
+        $res_obj = new Dj_App_Result();
+
+        try {
+            $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
+            
+            // Sane defaults
+            $smtp_host = Dj_App_Config::cfg('plugins.contact_form.smtp_host', 'localhost');
+            $smtp_port = Dj_App_Config::cfg('plugins.contact_form.smtp_port', 25);
+            $smtp_username = Dj_App_Config::cfg('plugins.contact_form.smtp_username');
+            $smtp_password = Dj_App_Config::cfg('plugins.contact_form.smtp_password');
+            $to_email = Dj_App_Config::cfg('plugins.contact_form.to_email', 'admin@localhost');
+            
+            // Basic configuration
+            if (!empty($smtp_host) && $smtp_host !== 'localhost') {
+                $mailer->isSMTP();
+                $mailer->Host = $smtp_host;
+                $mailer->SMTPAuth = !empty($smtp_username);
+                $mailer->Username = $smtp_username;
+                $mailer->Password = $smtp_password;
+                $mailer->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
+                $mailer->Port = $smtp_port;
+            }
+
+            $mailer->setFrom($from_email, 'Contact Form');
+            $mailer->addAddress($to_email);
+            $mailer->addReplyTo($from_email);
+            $mailer->isHTML(false);
+            $mailer->Subject = 'New Contact Form Message';
+            $mailer->Body = "New message from: {$from_email}\n\n{$message}";
+
+            // Allow other plugins to modify mailer
+            $mailer = Dj_App_Hooks::applyFilter('app.plugin.contact_form.mailer', $mailer, ['from_email' => $from_email, 'message' => $message]);
+
+            $send_result = $mailer->send();
+            if ($send_result) {
+                $res_obj->status(1);
+            }
+        } catch (\PHPMailer\PHPMailer\Exception $e) {
+            $res_obj->msg = 'Mailer Error: ' . $e->getMessage();
+        } catch (Exception $e) {
+            $res_obj->msg = $e->getMessage();
         }
 
         return $res_obj;
