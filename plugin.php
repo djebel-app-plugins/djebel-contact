@@ -309,7 +309,7 @@ class Djebel_Contact_Form
         $fp = null;
 
         try {
-            Dj_App_Util::time( __METHOD__ );
+            Dj_App_Util::microtime( __METHOD__ );
             $dir = dirname($file);
 
             $res = Dj_App_File_Util::mkdir($dir);
