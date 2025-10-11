@@ -355,7 +355,7 @@ class Djebel_Contact_Form
                 fclose($fp);
             }
 
-            $res_obj->exec_time = Dj_App_Util::time( __METHOD__ );
+            $res_obj->exec_time = Dj_App_Util::microtime( __METHOD__ );
         }
 
         return $res_obj;
