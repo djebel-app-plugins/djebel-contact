@@ -22,20 +22,27 @@ license: gpl2
 /**
  * Custom exception for honeypot detection - silently handled
  */
-class Djebel_Contact_Form_Honeypot_Exception extends Exception
+class Djebel_Plugin_Contact_Honeypot_Exception extends Exception
 {
     // This exception is intentionally silent - no message needed
 }
 
-$obj = new Djebel_Contact_Form();
+$obj = Djebel_Plugin_Contact::getInstance();
+Dj_App_Hooks::addAction('app.core.init', [ $obj, 'init' ]);
 
-class Djebel_Contact_Form
+class Djebel_Plugin_Contact
 {
     private $file = '';
-    public function __construct()
+
+    public static function getInstance()
     {
-        // Only register core init - hooks will be registered later
-        Dj_App_Hooks::addAction('app.core.init', [ $this, 'init' ]);
+        static $instance = null;
+
+        if (is_null($instance)) {
+            $instance = new self();
+        }
+
+        return $instance;
     }
 
     public function init()
@@ -56,7 +63,7 @@ class Djebel_Contact_Form
             '{DD}' => date('d'),
         ];
 
-        $file = str_ireplace(array_keys($replace_str), array_values($replace_str), $file);
+        $file = Dj_App_Util::replaceTags($file, $replace_str);
         $this->setFile($file);
 
         $shortcode_obj = Dj_App_Shortcode::getInstance();
@@ -159,7 +166,7 @@ class Djebel_Contact_Form
                 $message_enc = '';
                 $msg = 'Message sent successfully!';
                 $msg = Dj_App_Util::msg($msg, Dj_App_Util::MSG_SUCCESS);
-            } catch (Djebel_Contact_Form_Honeypot_Exception $e) {
+            } catch (Djebel_Plugin_Contact_Honeypot_Exception $e) {
                 // Honeypot detected - return fake success without saving data
                 $email_enc = '';
                 $message_enc = '';
@@ -330,7 +337,7 @@ class Djebel_Contact_Form
     /**
      * Validate honeypot fields via hook
      * @param array $ctx
-     * @throws Djebel_Contact_Form_Honeypot_Exception
+     * @throws Djebel_Plugin_Contact_Honeypot_Exception
      */
     public function validateHoneypot($ctx)
     {
@@ -340,7 +347,7 @@ class Djebel_Contact_Form
         
         // SPAM if first_name_999 is filled OR last_name_999 is changed from default
         if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 != 'name')) {
-            throw new Djebel_Contact_Form_Honeypot_Exception();
+            throw new Djebel_Plugin_Contact_Honeypot_Exception();
         }
     }
 
