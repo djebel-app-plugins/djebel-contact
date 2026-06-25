@@ -1,7 +1,7 @@
 <?php
 /*
 plugin_name: Djebel Contact
-plugin_uri: https://djebel.com/plugins/djebel-contact-form
+plugin_uri: https://djebel.com/plugins/djebel-contact
 description: Contact form plugin
 version: 1.0.0
 load_priority:20
@@ -13,7 +13,7 @@ tested_with_dj_app_ver: 1.0.0
 author_name: Svetoslav Marinov (Slavi)
 company_name: Orbisius
 author_uri: https://orbisius.com
-text_domain: djebel-contact-form
+text_domain: djebel-plugin-contact
 license: gpl2
 */
 
@@ -43,7 +43,12 @@ class Djebel_Contact_Form
         // Load PHPMailer only when plugin actually runs
         require_once __DIR__ . '/vendor/autoload.php';
 
-        $file = Dj_App_Util::getCorePrivateDataDir() . '/plugins/djebel-contact-form/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
+        $params = [
+            'plugin' => 'djebel-contact',
+        ];
+
+        $dir = Dj_App_Util::getCorePrivateDataDir($params);
+        $file = $dir . '/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
 
         $replace_str = [
             '{YYYY}' => date('Y'),
@@ -55,19 +60,19 @@ class Djebel_Contact_Form
         $this->setFile($file);
 
         $shortcode_obj = Dj_App_Shortcode::getInstance();
-        $shortcode_obj->addShortcode('djebel_contact_form', [ $this, 'renderForm' ] );
+        $shortcode_obj->addShortcode('djebel_contact', [ $this, 'renderForm' ] );
 
         // Add honeypot via hook
-        Dj_App_Hooks::addAction('app.plugin.contact_form.form_start', [ $this, 'renderHoneypot' ]);
+        Dj_App_Hooks::addAction('app.plugin.contact.form_start', [ $this, 'renderHoneypot' ]);
         
         // Add honeypot validation via hook
-        Dj_App_Hooks::addAction('app.plugin.contact_form.validate_data', [ $this, 'validateHoneypot' ]);
+        Dj_App_Hooks::addAction('app.plugin.contact.validate_data', [ $this, 'validateHoneypot' ]);
         
         // Add CSV saving via hook
-        Dj_App_Hooks::addAction('app.plugin.contact_form.message_processed', [ $this, 'saveToCSV' ]);
+        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'saveToCSV' ]);
         
         // Add email sending after successful submission
-        Dj_App_Hooks::addAction('app.plugin.contact_form.message_processed', [ $this, 'sendEmailNotification' ]);
+        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'sendEmailNotification' ]);
     }
 
     /**
@@ -79,15 +84,24 @@ class Djebel_Contact_Form
     {
         $msg = '';
         $req_obj = Dj_App_Request::getInstance();
-        $email = $req_obj->get('contact_email');
-        $message = $req_obj->get('contact_message');
+        $email = $req_obj->get('djebel_plugin_contact_email');
+        $message = $req_obj->get('djebel_plugin_contact_message');
         $email_enc = $req_obj->encode($email);
         $message_enc = $req_obj->encode($message);
 
-        $title = empty($params['title']) ? '' : trim($params['title']);
-        $cta_text = empty($params['cta_text']) ? '' : trim($params['cta_text']);
+        $title = empty($params['title']) ? '' : Dj_App_String_Util::trim($params['title']);
+        $cta_text = empty($params['cta_text']) ? '' : Dj_App_String_Util::trim($params['cta_text']);
         $render_agree = empty($params['render_agree']) ? 0 : 1;
         $auto_focus = empty($params['auto_focus']) ? 0 : 1;
+
+        $email_placeholder = empty($params['email_placeholder']) ? 'Enter your email address' : Dj_App_String_Util::trim($params['email_placeholder']);
+        $email_placeholder = Djebel_App_HTML::encodeEntities($email_placeholder);
+
+        $message_placeholder = empty($params['message_placeholder']) ? 'Enter your message' : Dj_App_String_Util::trim($params['message_placeholder']);
+        $message_placeholder = Djebel_App_HTML::encodeEntities($message_placeholder);
+
+        $submit_text = empty($params['submit_text']) ? 'Send Message' : Dj_App_String_Util::trim($params['submit_text']);
+        $submit_text = Djebel_App_HTML::encodeEntities($submit_text);
 
         $agree_text = '';
 
@@ -96,7 +110,7 @@ class Djebel_Contact_Form
             $agree_text = Djebel_App_HTML::encodeEntities($agree_text);
         }
 
-        if ($req_obj->isPost('contact_email')) {
+        if ($req_obj->isPost('djebel_plugin_contact_email')) {
             try {
                 // Normal validation for legitimate submissions
                 if (empty($email)) {
@@ -109,9 +123,9 @@ class Djebel_Contact_Form
                     throw new Dj_App_Exception('Please enter a message');
                 }
 
-                $contact_gdpr_accept = $req_obj->contact_gdpr_accept;
+                $gdpr_accept = $req_obj->djebel_plugin_contact_gdpr_accept;
 
-                if ($render_agree && empty($contact_gdpr_accept)) {
+                if ($render_agree && empty($gdpr_accept)) {
                     throw new Dj_App_Exception('Please agree to be contacted');
                 }
 
@@ -122,7 +136,7 @@ class Djebel_Contact_Form
 
                 $ctx = [];
                 $ctx['data'] = $data;
-                Dj_App_Hooks::doAction( 'app.plugin.contact_form.validate_data', $ctx );
+                Dj_App_Hooks::doAction( 'app.plugin.contact.validate_data', $ctx );
 
                 $data = [];
                 $data['email'] = $email;
@@ -131,7 +145,7 @@ class Djebel_Contact_Form
                 $data['user_agent'] = $req_obj->getUserAgent();
                 $data['ip'] = empty($_SERVER['REMOTE_ADDR']) ? '' : $_SERVER['REMOTE_ADDR'];
 
-                $data = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.data', $data );
+                $data = Dj_App_Hooks::applyFilter( 'app.plugin.contact.data', $data );
 
                 // Trigger message processed hook for saving and other actions
                 $message_ctx = [
@@ -139,7 +153,7 @@ class Djebel_Contact_Form
                     'message' => $message,
                     'data' => $data
                 ];
-                Dj_App_Hooks::doAction('app.plugin.contact_form.message_processed', $message_ctx);
+                Dj_App_Hooks::doAction('app.plugin.contact.message_processed', $message_ctx);
 
                 $email_enc = ''; // no need to show it again
                 $message_enc = '';
@@ -158,8 +172,8 @@ class Djebel_Contact_Form
         }
         ?>
         <style>
-        /* Contact Form Optional Field Styles */
-        .djebel-contact-form-optional-field {
+        /* Honeypot field — visually hidden, kept off-screen */
+        .djebel-plugin-contact-optional-field {
             position: absolute;
             left: -9999px;
             top: -9999px;
@@ -169,7 +183,8 @@ class Djebel_Contact_Form
             opacity: 0;
             pointer-events: none;
         }
-        .djebel-contact-form-optional-field input {
+
+        .djebel-plugin-contact-optional-field input {
             position: absolute;
             left: -9999px;
             top: -9999px;
@@ -179,62 +194,105 @@ class Djebel_Contact_Form
             background: transparent;
             color: transparent;
         }
+
+        /* Form layout — baseline so the form is usable on any theme; a theme may override */
+        .djebel-plugin-contact-form {
+            max-width: 640px;
+        }
+
+        .djebel-plugin-contact-input-group {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            margin: 12px 0;
+        }
+
+        .djebel-plugin-contact-email-input,
+        .djebel-plugin-contact-message-textarea {
+            display: block;
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px 12px;
+            font: inherit;
+        }
+
+        .djebel-plugin-contact-message-textarea {
+            min-height: 140px;
+            resize: vertical;
+        }
+
+        .djebel-plugin-contact-submit-btn {
+            align-self: flex-start;
+            padding: 10px 18px;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        .djebel-plugin-contact-agree-section {
+            margin: 12px 0;
+        }
+
+        .djebel-plugin-contact-checkbox-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+        }
         </style>
         
         <?php if (!empty($title)) { ?>
-            <h3 class="djebel-contact-form-title"><?php echo Djebel_App_HTML::encodeEntities($title); ?></h3>
+            <h3 class="djebel-plugin-contact-title"><?php echo Djebel_App_HTML::encodeEntities($title); ?></h3>
         <?php } ?>
         
-        <div class="djebel-contact-form-msg"><?php echo $msg; ?></div>
+        <div class="djebel-plugin-contact-msg"><?php echo $msg; ?></div>
 
-        <form id="djebel-contact-form-form" class="djebel-contact-form-form" method="post" action="">
+        <form id="djebel-plugin-contact-form" class="djebel-plugin-contact-form" method="post" action="">
             <?php if (!empty($cta_text)) { ?>
-                <div class="djebel-contact-form-cta"><?php echo Djebel_App_HTML::encodeEntities($cta_text); ?></div>
+                <div class="djebel-plugin-contact-cta"><?php echo Djebel_App_HTML::encodeEntities($cta_text); ?></div>
             <?php } ?>
             
-            <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.form_start' ); ?>
+            <?php Dj_App_Hooks::doAction( 'app.plugin.contact.form_start' ); ?>
             
             
-            <div class="contact-input-group">
+            <div class="djebel-plugin-contact-input-group">
                 <input type="email" 
-                       id="contact_email" 
-                       name="contact_email" 
+                       id="djebel_plugin_contact_email" 
+                       name="djebel_plugin_contact_email" 
                        value="<?php echo $email_enc; ?>"
                        <?php echo $auto_focus ? 'autofocus="autofocus"' : ''; ?>
-                       placeholder="Enter your email address" 
-                       required="required" 
-                       class="contact-email-input" />
+                       placeholder="<?php echo $email_placeholder; ?>"
+                       required="required"
+                       class="djebel-plugin-contact-email-input" />
                 
-                <textarea id="contact_message" 
-                          name="contact_message" 
-                          placeholder="Enter your message"
+                <textarea id="djebel_plugin_contact_message"
+                          name="djebel_plugin_contact_message"
+                          placeholder="<?php echo $message_placeholder; ?>"
                           required="required" 
                           rows="6"
-                          class="contact-message-textarea"><?php echo $message_enc; ?></textarea>
+                          class="djebel-plugin-contact-message-textarea"><?php echo $message_enc; ?></textarea>
                 
-                <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.before_submit' ); ?>
+                <?php Dj_App_Hooks::doAction( 'app.plugin.contact.before_submit' ); ?>
                 
-                <button type="submit" 
-                        name="contact_submit" 
-                        class="contact-submit-btn">
-                    Send Message
+                <button type="submit"
+                        name="djebel_plugin_contact_submit"
+                        class="djebel-plugin-contact-submit-btn">
+                    <?php echo $submit_text; ?>
                 </button>
             </div>
 
             <?php if ($render_agree) { ?>
-                <div class="contact-agree-section">
-                    <label class="contact-checkbox-label">
+                <div class="djebel-plugin-contact-agree-section">
+                    <label class="djebel-plugin-contact-checkbox-label">
                         <input type="checkbox" 
-                               name="contact_gdpr_accept" 
+                               name="djebel_plugin_contact_gdpr_accept" 
                                value="1" 
                                required="required" 
-                               class="contact-checkbox" />
-                        <span class="contact-agree-text"><?php echo $agree_text; ?></span>
+                               class="djebel-plugin-contact-checkbox" />
+                        <span class="djebel-plugin-contact-agree-text"><?php echo $agree_text; ?></span>
                     </label>
                 </div>
             <?php } ?>
             
-            <?php Dj_App_Hooks::doAction( 'app.plugin.contact_form.form_end' ); ?>
+            <?php Dj_App_Hooks::doAction( 'app.plugin.contact.form_end' ); ?>
         </form>
         <?php
     }
@@ -246,7 +304,7 @@ class Djebel_Contact_Form
     {
         ?>
         <style>
-        .contact-form-optional { 
+        .djebel-plugin-contact-optional { 
             position: relative; 
             height: 0; 
             overflow: hidden; 
@@ -255,7 +313,7 @@ class Djebel_Contact_Form
         }
         </style>
         
-        <div class="contact-form-optional">
+        <div class="djebel-plugin-contact-optional">
             <input type="text"
                    name="first_name_999" 
                    value="" 
@@ -281,7 +339,7 @@ class Djebel_Contact_Form
         $last_name_999 = $req_obj->get('last_name_999');
         
         // SPAM if first_name_999 is filled OR last_name_999 is changed from default
-        if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 !== 'name')) {
+        if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 != 'name')) {
             throw new Djebel_Contact_Form_Honeypot_Exception();
         }
     }
@@ -289,13 +347,13 @@ class Djebel_Contact_Form
     public function getFile(): string
     {
         $file = $this->file;
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.file', $file );
+        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact.file', $file );
         return $file;
     }
 
     public function setFile(string $file): void
     {
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact_form.set_file', $file );
+        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact.set_file', $file );
         $this->file = $file;
     }
 
@@ -410,15 +468,37 @@ class Djebel_Contact_Form
         try {
             $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
             
-            // Sane defaults
-            $smtp_host = Dj_App_Config::cfg('plugins.contact_form.smtp_host', 'localhost');
-            $smtp_port = Dj_App_Config::cfg('plugins.contact_form.smtp_port', 25);
-            $smtp_username = Dj_App_Config::cfg('plugins.contact_form.smtp_username');
-            $smtp_password = Dj_App_Config::cfg('plugins.contact_form.smtp_password');
-            $to_email = Dj_App_Config::cfg('plugins.contact_form.to_email', 'admin@localhost');
+            $options_obj = Dj_App_Options::getInstance();
+
+            // Mailer settings come from app.ini [plugins] (djebel-plugin-contact.*)
+            $smtp_host = $options_obj->get('plugins.djebel-plugin-contact.smtp_host', 'localhost');
+            $smtp_port = $options_obj->get('plugins.djebel-plugin-contact.smtp_port', 25);
+            $smtp_username = $options_obj->get('plugins.djebel-plugin-contact.smtp_username');
+            $smtp_password = $options_obj->get('plugins.djebel-plugin-contact.smtp_password');
+            $to_email = $options_obj->get('plugins.djebel-plugin-contact.to_email', 'admin@localhost');
+
+            // Send FROM our own address (not the visitor's) so SPF/DKIM pass;
+            // fall back to the recipient address when from_email isn't set.
+            $from_email_cfg = $options_obj->get('plugins.djebel-plugin-contact.from_email');
+            $from_email_cfg = empty($from_email_cfg) ? $to_email : $from_email_cfg;
+            $from_name = $options_obj->get('plugins.djebel-plugin-contact.from_name', 'Contact Form');
+
+            // The visitor's address becomes Reply-To so replies reach them
+            $reply_to_email = $from_email;
+
+            $ctx = [
+                'from_email' => $from_email,
+                'to_email' => $to_email,
+                'message' => $message,
+            ];
+
+            $to_email = Dj_App_Hooks::applyFilter('app.plugin.contact.to_email', $to_email, $ctx);
+            $from_email_cfg = Dj_App_Hooks::applyFilter('app.plugin.contact.from_email', $from_email_cfg, $ctx);
+            $from_name = Dj_App_Hooks::applyFilter('app.plugin.contact.from_name', $from_name, $ctx);
+            $reply_to_email = Dj_App_Hooks::applyFilter('app.plugin.contact.reply_to', $reply_to_email, $ctx);
             
             // Basic configuration
-            if (!empty($smtp_host) && $smtp_host !== 'localhost') {
+            if (!empty($smtp_host) && $smtp_host != 'localhost') {
                 $mailer->isSMTP();
                 $mailer->Host = $smtp_host;
                 $mailer->SMTPAuth = !empty($smtp_username);
@@ -428,15 +508,18 @@ class Djebel_Contact_Form
                 $mailer->Port = $smtp_port;
             }
 
-            $mailer->setFrom($from_email, 'Contact Form');
+            $mailer->setFrom($from_email_cfg, $from_name);
             $mailer->addAddress($to_email);
-            $mailer->addReplyTo($from_email);
+
+            if (!empty($reply_to_email)) {
+                $mailer->addReplyTo($reply_to_email);
+            }
             $mailer->isHTML(false);
             $mailer->Subject = 'New Contact Form Message';
             $mailer->Body = "New message from: {$from_email}\n\n{$message}";
 
             // Allow other plugins to modify mailer
-            $mailer = Dj_App_Hooks::applyFilter('app.plugin.contact_form.mailer', $mailer, ['from_email' => $from_email, 'message' => $message]);
+            $mailer = Dj_App_Hooks::applyFilter('app.plugin.contact.mailer', $mailer, ['from_email' => $from_email, 'message' => $message]);
 
             $send_result = $mailer->send();
             if ($send_result) {
