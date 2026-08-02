@@ -45,9 +45,6 @@ class Djebel_Plugin_Contact
 
     public function init()
     {
-        // Load PHPMailer only when plugin actually runs
-        require_once __DIR__ . '/vendor/autoload.php';
-
         $shortcode_obj = Dj_App_Shortcode::getInstance();
         $shortcode_obj->addShortcode('djebel_contact', [ $this, 'renderForm' ] );
 
@@ -359,8 +356,12 @@ class Djebel_Plugin_Contact
         $res_obj = new Dj_App_Result();
 
         try {
+            // Loaded here, not in init(): init() runs on every request, but PHPMailer is
+            // only needed by the rare request that actually sends.
+            require_once __DIR__ . '/vendor/autoload.php';
+
             $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
-            
+
             $options_obj = Dj_App_Options::getInstance();
 
             // Mailer settings come from app.ini [plugins] (djebel-plugin-contact.*)
