@@ -32,8 +32,6 @@ Dj_App_Hooks::addAction('app.core.init', [ $obj, 'init' ]);
 
 class Djebel_Plugin_Contact
 {
-    private $file = '';
-
     public static function getInstance()
     {
         static $instance = null;
@@ -50,22 +48,6 @@ class Djebel_Plugin_Contact
         // Load PHPMailer only when plugin actually runs
         require_once __DIR__ . '/vendor/autoload.php';
 
-        $params = [
-            'plugin' => 'djebel-contact',
-        ];
-
-        $dir = Dj_App_Util::getCorePrivateDataDir($params);
-        $file = $dir . '/{YYYY}/{MM}/data_{YYYY}-{MM}-{DD}.csv';
-
-        $replace_str = [
-            '{YYYY}' => date('Y'),
-            '{MM}' => date('m'),
-            '{DD}' => date('d'),
-        ];
-
-        $file = Dj_App_Util::replaceTags($file, $replace_str);
-        $this->setFile($file);
-
         $shortcode_obj = Dj_App_Shortcode::getInstance();
         $shortcode_obj->addShortcode('djebel_contact', [ $this, 'renderForm' ] );
 
@@ -74,10 +56,7 @@ class Djebel_Plugin_Contact
         
         // Add honeypot validation via hook
         Dj_App_Hooks::addAction('app.plugin.contact.validate_data', [ $this, 'validateHoneypot' ]);
-        
-        // Add CSV saving via hook
-        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'saveToCSV' ]);
-        
+
         // Add email sending after successful submission
         Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'sendEmailNotification' ]);
     }
@@ -348,99 +327,6 @@ class Djebel_Plugin_Contact
         // SPAM if first_name_999 is filled OR last_name_999 is changed from default
         if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 != 'name')) {
             throw new Djebel_Plugin_Contact_Honeypot_Exception();
-        }
-    }
-
-    public function getFile(): string
-    {
-        $file = $this->file;
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact.file', $file );
-        return $file;
-    }
-
-    public function setFile(string $file): void
-    {
-        $file = Dj_App_Hooks::applyFilter( 'app.plugin.contact.set_file', $file );
-        $this->file = $file;
-    }
-
-    /**
-     * @param string $file
-     * @param array $data
-     * @return Dj_App_Result
-     */
-    public function writeCsv($file, $data = []) {
-        $res_obj = new Dj_App_Result();
-        $fp = null;
-
-        try {
-            Dj_App_Util::microtime( __METHOD__ );
-            $dir = dirname($file);
-
-            $res = Dj_App_File_Util::mkdir($dir);
-
-            if (empty($res)) {
-                throw new Dj_App_Exception('Failed to create directory ' . $dir);
-            }
-
-            $fp = fopen($file, 'ab');
-
-            if (empty($fp)) {
-                throw new Dj_App_File_Util_Exception("Couldn't create file", ['dir' => $dir]);
-            }
-
-            $fl_res = flock($fp, LOCK_EX);
-
-            if (!$fl_res) {
-                throw new Dj_App_File_Util_Exception("Couldn't lock file", ['file' => $file]);
-            }
-
-            $file_size = filesize($file);
-
-            // new file so it needs a header
-            if ($file_size < 100) {
-                $header_cols = array_keys($data); // this is a row
-                $header_cols = array_map('Dj_App_String_Util::formatStringId', $header_cols);
-                $csv_res = fputcsv($fp, $header_cols, ",", '"', '\\');
-            }
-
-            // use csv; keep php 8.x happy and without warnings.
-            $csv_res = fputcsv($fp, $data, ",", '"', '\\');
-
-            if (empty($csv_res)) {
-                throw new Dj_App_File_Util_Exception("Couldn't write to file", ['file' => $file]);
-            }
-
-            $res_obj->status(1);
-        } catch (Exception $e) {
-            $res_obj->msg = $e->getMessage();
-        } finally {
-            if (!empty($fp)) {
-                flock($fp, LOCK_UN);
-                fclose($fp);
-            }
-
-            $res_obj->exec_time = Dj_App_Util::microtime( __METHOD__ );
-        }
-
-        return $res_obj;
-    }
-
-    /**
-     * Save message to CSV via hook
-     * @param array $ctx
-     */
-    public function saveToCSV($ctx)
-    {
-        if (empty($ctx['data'])) {
-            return;
-        }
-
-        $file = $this->getFile();
-        $res = $this->writeCsv($file, $ctx['data']);
-
-        if ($res->isError()) {
-            error_log('Contact form CSV save failed: ' . $res->msg);
         }
     }
 
