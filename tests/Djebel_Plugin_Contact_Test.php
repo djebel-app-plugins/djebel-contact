@@ -10,17 +10,27 @@ class Djebel_Plugin_Contact_Test extends TestCase
 {
     private $old_post = [];
     private $old_server = [];
+    private $original_options = [];
+    private $last_ctx = [];
+    private $to_email_calls = 0;
+    private $mailer_facts = [];
 
     protected function setUp(): void
     {
         $this->old_post = $_POST;
         $this->old_server = $_SERVER;
+
+        $options_obj = Dj_App_Options::getInstance();
+        $this->original_options = $options_obj->getAll();
     }
 
     protected function tearDown(): void
     {
         $_POST = $this->old_post;
         $_SERVER = $this->old_server;
+
+        $options_obj = Dj_App_Options::getInstance();
+        $options_obj->setData($this->original_options);
 
         $req_obj = Dj_App_Request::getInstance();
         $req_obj->set('djebel_plugin_contact_email', '');
@@ -300,5 +310,325 @@ class Djebel_Plugin_Contact_Test extends TestCase
 
         // A bot's message that got as far as being recorded would show that listener's text instead
         $this->assertSame($person_html, $bot_html);
+    }
+
+    /**
+     * Stands in for a listener that forgets to return.
+     */
+    public function filterForgetsReturn($val, $ctx = [])
+    {
+        return null;
+    }
+
+    public function recordCtx($ctx = [])
+    {
+        $this->last_ctx = $ctx;
+    }
+
+    public function filterHoneypotFieldsRenamed($honeypot_fields)
+    {
+        $honeypot_fields = [
+            'trap_field' => 'website_url',
+            'marker_field' => 'company_name',
+            'marker_value' => 'acme',
+        ];
+
+        return $honeypot_fields;
+    }
+
+    public function filterHoneypotFieldsOnAFormField($honeypot_fields)
+    {
+        $honeypot_fields['trap_field'] = 'djebel_plugin_contact_email';
+
+        return $honeypot_fields;
+    }
+
+    public function filterHoneypotFieldsAlike($honeypot_fields)
+    {
+        $honeypot_fields['marker_field'] = $honeypot_fields['trap_field'];
+
+        return $honeypot_fields;
+    }
+
+    /**
+     * Pins that a site's filter renames the hidden fields that catch bots: they print under the new
+     * names, and the old trap name is no longer the one checked.
+     */
+    public function testHoneypotFieldsTakeTheNamesAFilterGives(): void
+    {
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+        $req_obj = Dj_App_Request::getInstance();
+        $req_obj->set('first_name_999', 'bot');
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsRenamed']);
+        ob_start();
+
+        try {
+            $plugin_obj->renderHoneypot();
+            $plugin_obj->validateHoneypot();
+        } finally {
+            $honeypot_html = ob_get_clean();
+            $is_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsRenamed']);
+        }
+
+        $this->assertTrue($is_removed, 'the honeypot fields listener came off');
+        $this->assertStringContainsString('name="website_url"', $honeypot_html);
+        $this->assertStringContainsString('name="company_name"', $honeypot_html);
+        $this->assertStringContainsString('value="acme"', $honeypot_html);
+        $this->assertStringNotContainsString('first_name_999', $honeypot_html);
+    }
+
+    /**
+     * Pins that a bot filling the renamed trap is caught.
+     */
+    public function testHoneypotCatchesTheRenamedTrap(): void
+    {
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+        $req_obj = Dj_App_Request::getInstance();
+        $req_obj->set('website_url', 'bot');
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsRenamed']);
+        $this->expectException(Djebel_Plugin_Contact_Honeypot_Exception::class);
+
+        try {
+            $plugin_obj->validateHoneypot();
+        } finally {
+            $req_obj->set('website_url', '');
+            $is_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsRenamed']);
+            $this->assertTrue($is_removed, 'the honeypot fields listener came off');
+        }
+    }
+
+    /**
+     * Pins that the hidden fields keep their names when a filter's names would catch a person: a trap
+     * named like one of the form's own fields, or a trap and a marker named alike.
+     */
+    public function testHoneypotFieldsRefuseNamesThatCatchPeople(): void
+    {
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsOnAFormField']);
+
+        try {
+            $form_field_names = $plugin_obj->getHoneypotFields();
+        } finally {
+            $is_form_field_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsOnAFormField']);
+        }
+
+        $this->assertTrue($is_form_field_removed, 'the form field listener came off');
+        $this->assertSame(Djebel_Plugin_Contact::HONEYPOT_FIELDS, $form_field_names);
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsAlike']);
+
+        try {
+            $alike_names = $plugin_obj->getHoneypotFields();
+        } finally {
+            $is_alike_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.honeypot_fields', [$this, 'filterHoneypotFieldsAlike']);
+        }
+
+        $this->assertTrue($is_alike_removed, 'the alike names listener came off');
+        $this->assertSame(Djebel_Plugin_Contact::HONEYPOT_FIELDS, $alike_names);
+    }
+
+    /**
+     * Pins that a listener on the message's fields that forgets its return leaves them as they were,
+     * so whatever stores or sends the message still gets them.
+     */
+    public function testMessageKeepsItsFieldsWhenTheDataListenerForgetsItsReturn(): void
+    {
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+
+        $_POST = [
+            'djebel_plugin_contact_email' => 'visitor@example.com',
+            'djebel_plugin_contact_message' => 'Hello',
+        ];
+
+        $req_obj = Dj_App_Request::getInstance();
+        $req_obj->set('djebel_plugin_contact_email', 'visitor@example.com');
+        $req_obj->set('djebel_plugin_contact_message', 'Hello');
+
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.data', [$this, 'filterForgetsReturn']);
+        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [$this, 'recordCtx']);
+
+        try {
+            ob_start();
+            $plugin_obj->renderForm();
+        } finally {
+            $form_html = ob_get_clean();
+            $is_data_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.data', [$this, 'filterForgetsReturn']);
+            $is_record_removed = Dj_App_Hooks::removeAction('app.plugin.contact.message_processed', [$this, 'recordCtx']);
+        }
+
+        $this->assertTrue($is_data_removed, 'the data listener came off');
+        $this->assertTrue($is_record_removed, 'the recording listener came off');
+        $this->assertStringContainsString('Message sent successfully!', $form_html);
+        $this->assertSame('visitor@example.com', $this->last_ctx['data']['email']);
+    }
+
+    public function filterSendNotificationOff($send_notification, $ctx = [])
+    {
+        $send_notification = 'off';
+
+        return $send_notification;
+    }
+
+    public function filterCountToEmail($to_email, $ctx = [])
+    {
+        $this->to_email_calls++;
+
+        return $to_email;
+    }
+
+    /**
+     * Pins that a site's filter can keep the owner's email from being sent: it is never built.
+     */
+    public function testNotificationIsSkippedWhenAFilterSaysOff(): void
+    {
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+
+        $message_ctx = [
+            'email' => 'visitor@example.com',
+            'message' => 'Hello',
+        ];
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.send_notification', [$this, 'filterSendNotificationOff']);
+        Dj_App_Hooks::addFilter('app.plugin.contact.to_email', [$this, 'filterCountToEmail']);
+
+        try {
+            $plugin_obj->sendEmailNotification($message_ctx);
+        } finally {
+            $is_off_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.send_notification', [$this, 'filterSendNotificationOff']);
+            $is_count_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.to_email', [$this, 'filterCountToEmail']);
+        }
+
+        $this->assertTrue($is_off_removed, 'the send notification listener came off');
+        $this->assertTrue($is_count_removed, 'the counting listener came off');
+        $this->assertSame(0, $this->to_email_calls);
+    }
+
+    /**
+     * Sends through a server that refuses at once, so no email can leave a test, and notes what the
+     * email was built with.
+     */
+    public function filterMailerUnreachableSmtp($mailer, $ctx = [])
+    {
+        // Port 1 on this machine refuses the connection at once
+        $mailer->isSMTP();
+        $mailer->Host = '127.0.0.1';
+        $mailer->Port = 1;
+        $mailer->SMTPAutoTLS = false;
+        $mailer->Timeout = 2;
+
+        $to_addresses = $mailer->getToAddresses();
+        $reply_to_addresses = $mailer->getReplyToAddresses();
+
+        $this->mailer_facts = [
+            'from' => $mailer->From,
+            'from_name' => $mailer->FromName,
+            'to' => array_column($to_addresses, 0),
+            'reply_to' => array_keys($reply_to_addresses),
+        ];
+
+        return $mailer;
+    }
+
+    /**
+     * Gives the plugin real addresses, so a send gets as far as connecting.
+     * @return string the recipient the plugin now reads
+     */
+    private function setMailOptions()
+    {
+        $options_obj = Dj_App_Options::getInstance();
+        $mail_options = $options_obj->parseBuffer("[plugins]\ndjebel-plugin-contact.to_email = owner@example.com\ndjebel-plugin-contact.from_email = site@example.com\n");
+        $options_obj->setData($mail_options);
+        $to_email = $options_obj->get('plugins.djebel-plugin-contact.to_email');
+
+        return $to_email;
+    }
+
+    /**
+     * Pins that a site's listener hears how the owner's email went, with the message and the send's
+     * result.
+     */
+    public function testNotificationHandledCarriesTheSendResult(): void
+    {
+        $to_email = $this->setMailOptions();
+        $this->assertSame('owner@example.com', $to_email);
+
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+
+        $message_ctx = [
+            'email' => 'visitor@example.com',
+            'message' => 'Hello',
+        ];
+
+        Dj_App_Hooks::addFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp']);
+        Dj_App_Hooks::addAction('app.plugin.contact.notification_handled', [$this, 'recordCtx']);
+
+        try {
+            $plugin_obj->sendEmailNotification($message_ctx);
+        } finally {
+            $is_smtp_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp']);
+            $is_record_removed = Dj_App_Hooks::removeAction('app.plugin.contact.notification_handled', [$this, 'recordCtx']);
+        }
+
+        $this->assertTrue($is_smtp_removed, 'the mailer listener came off');
+        $this->assertTrue($is_record_removed, 'the recording listener came off');
+        $this->assertSame('visitor@example.com', $this->last_ctx['email']);
+        $this->assertInstanceOf(Dj_App_Result::class, $this->last_ctx['res_obj']);
+        $this->assertTrue($this->last_ctx['res_obj']->isError(), 'no email can leave a test');
+    }
+
+    /**
+     * Pins that listeners on the email's addresses and on the mailer that forget their return leave the
+     * plugin's own values: the email is built with them and gets as far as connecting.
+     */
+    public function testEmailKeepsItsSettingsWhenListenersForgetTheirReturn(): void
+    {
+        $to_email = $this->setMailOptions();
+        $this->assertSame('owner@example.com', $to_email);
+
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+
+        $forgetful_hooks = [
+            'app.plugin.contact.to_email',
+            'app.plugin.contact.from_email',
+            'app.plugin.contact.from_name',
+            'app.plugin.contact.reply_to',
+            'app.plugin.contact.mailer',
+        ];
+
+        foreach ($forgetful_hooks as $hook_name) {
+            Dj_App_Hooks::addFilter($hook_name, [$this, 'filterForgetsReturn']);
+        }
+
+        // Runs before the forgetful mailer listener, which keeps its default priority
+        Dj_App_Hooks::addFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp'], 1);
+
+        try {
+            $email_res_obj = $plugin_obj->sendEmail('visitor@example.com', 'Hello');
+        } finally {
+            $removed_hooks = [];
+
+            foreach ($forgetful_hooks as $hook_name) {
+                $removed_hooks[$hook_name] = Dj_App_Hooks::removeFilter($hook_name, [$this, 'filterForgetsReturn']);
+            }
+
+            $is_smtp_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp'], 1);
+        }
+
+        foreach ($removed_hooks as $hook_name => $is_removed) {
+            $this->assertTrue($is_removed, "the listener on {$hook_name} came off");
+        }
+
+        $this->assertTrue($is_smtp_removed, 'the mailer listener came off');
+        $this->assertTrue($email_res_obj->isError(), 'no email can leave a test');
+        $this->assertStringContainsString('SMTP', $email_res_obj->msg);
+        $this->assertSame('site@example.com', $this->mailer_facts['from']);
+        $this->assertSame('Contact Form', $this->mailer_facts['from_name']);
+        $this->assertSame([ 'owner@example.com', ], $this->mailer_facts['to']);
+        $this->assertSame([ 'visitor@example.com', ], $this->mailer_facts['reply_to']);
     }
 }

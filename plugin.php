@@ -32,6 +32,13 @@ Dj_App_Hooks::addAction('app.core.init', [ $obj, 'init' ]);
 
 class Djebel_Plugin_Contact
 {
+    // The hidden fields that catch bots: a person never fills the trap, and leaves the marker's value as it is
+    const HONEYPOT_FIELDS = [
+        'trap_field' => 'first_name_999',
+        'marker_field' => 'last_name_999',
+        'marker_value' => 'name',
+    ];
+
     public static function getInstance()
     {
         static $instance = null;
@@ -108,7 +115,7 @@ class Djebel_Plugin_Contact
                 // Normal validation for legitimate submissions
                 if (empty($email)) {
                     throw new Dj_App_Exception('Please enter your email');
-                } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                } elseif (!Dj_App_String_Util::isEmail($email)) {
                     throw new Dj_App_Exception('Invalid email');
                 }
 
@@ -139,7 +146,12 @@ class Djebel_Plugin_Contact
                 $data['user_agent'] = $req_obj->getUserAgent();
                 $data['ip'] = $req_obj->getUserIP();
 
-                $data = Dj_App_Hooks::applyFilter( 'app.plugin.contact.data', $data );
+                $filtered_data = Dj_App_Hooks::applyFilter( 'app.plugin.contact.data', $data );
+
+                // Anything but an array keeps the message's own fields
+                if (is_array($filtered_data)) {
+                    $data = $filtered_data;
+                }
 
                 // Trigger message processed hook for saving and other actions
                 $message_ctx = [
@@ -296,10 +308,14 @@ class Djebel_Plugin_Contact
     }
 
     /**
-     * Render honeypot fields via hook
+     * Render honeypot fields via hook, under the names getHoneypotFields() gives
      */
     public function renderHoneypot()
     {
+        $honeypot_fields = $this->getHoneypotFields();
+        $trap_field_esc = dj_esc_attr($honeypot_fields['trap_field']);
+        $marker_field_esc = dj_esc_attr($honeypot_fields['marker_field']);
+        $marker_value_esc = dj_esc_attr($honeypot_fields['marker_value']);
         ?>
         <style>
         .djebel-plugin-contact-optional { 
@@ -313,51 +329,109 @@ class Djebel_Plugin_Contact
         
         <div class="djebel-plugin-contact-optional">
             <input type="text"
-                   name="first_name_999" 
-                   value="" 
-                   tabindex="-1" 
+                   name="<?php echo $trap_field_esc; ?>"
+                   value=""
+                   tabindex="-1"
                    autocomplete="new-password" />
         </div>
-        
+
         <input type="hidden"
-               name="last_name_999" 
-               value="name" />
+               name="<?php echo $marker_field_esc; ?>"
+               value="<?php echo $marker_value_esc; ?>" />
         <?php
     }
 
     /**
-     * Validate honeypot fields via hook
-     * @param array $ctx
+     * Validate honeypot fields via hook, under the names getHoneypotFields() gives
      * @throws Djebel_Plugin_Contact_Honeypot_Exception
      */
-    public function validateHoneypot($ctx)
+    public function validateHoneypot()
     {
+        $honeypot_fields = $this->getHoneypotFields();
         $req_obj = Dj_App_Request::getInstance();
-        $first_name_999 = $req_obj->get('first_name_999');
-        $last_name_999 = $req_obj->get('last_name_999');
-        
-        // SPAM if first_name_999 is filled OR last_name_999 is changed from default
-        if (!empty($first_name_999) || (!empty($last_name_999) && $last_name_999 != 'name')) {
+        $trap_val = $req_obj->get($honeypot_fields['trap_field']);
+        $marker_val = $req_obj->get($honeypot_fields['marker_field']);
+
+        // SPAM if the trap is filled OR the marker is changed from its value
+        if (!empty($trap_val) || (!empty($marker_val) && $marker_val != $honeypot_fields['marker_value'])) {
             throw new Djebel_Plugin_Contact_Honeypot_Exception();
         }
     }
 
     /**
-     * Email notification hook handler
-     * @param array $ctx
+     * The names of the hidden fields that catch bots, and the value the marker has to keep. The
+     * app.plugin.contact.honeypot_fields filter can rename them, so a bot tuned to these names misses.
+     * Its set is taken whole or not at all: each value is letters, digits, '_' or '-', the trap and
+     * the marker differ, and neither takes a name of the form's own fields. A trap that a person
+     * fills would drop every message while the page reports it sent.
+     * @return array trap_field, marker_field, marker_value
      */
-    public function sendEmailNotification($ctx)
+    public function getHoneypotFields()
+    {
+        $honeypot_fields = self::HONEYPOT_FIELDS;
+        $filtered_fields = Dj_App_Hooks::applyFilter('app.plugin.contact.honeypot_fields', $honeypot_fields);
+
+        if (!is_array($filtered_fields)) {
+            return $honeypot_fields;
+        }
+
+        $trap_field = empty($filtered_fields['trap_field']) ? '' : $filtered_fields['trap_field'];
+        $marker_field = empty($filtered_fields['marker_field']) ? '' : $filtered_fields['marker_field'];
+        $marker_value = empty($filtered_fields['marker_value']) ? '' : $filtered_fields['marker_value'];
+
+        $is_name_set = Dj_App_String_Util::isAlphaNumericExt($trap_field)
+            && Dj_App_String_Util::isAlphaNumericExt($marker_field)
+            && Dj_App_String_Util::isAlphaNumericExt($marker_value);
+
+        if (!$is_name_set || $trap_field == $marker_field) {
+            return $honeypot_fields;
+        }
+
+        // Every field of the form itself starts with this
+        if ((strpos($trap_field, 'djebel_plugin_contact_') === 0) || (strpos($marker_field, 'djebel_plugin_contact_') === 0)) {
+            return $honeypot_fields;
+        }
+
+        $honeypot_fields = [
+            'trap_field' => $trap_field,
+            'marker_field' => $marker_field,
+            'marker_value' => $marker_value,
+        ];
+
+        return $honeypot_fields;
+    }
+
+    /**
+     * Email notification hook handler. The app.plugin.contact.send_notification filter is asked
+     * first, with the message's $ctx: an off word (0, false, 'no', 'off') skips the email, for a site
+     * that only stores its messages; a forgotten return still sends it. The
+     * app.plugin.contact.notification_handled action then gets the same $ctx with the send's result
+     * as res_obj, whether the email went out or not.
+     * @param array $ctx email, message, data
+     */
+    public function sendEmailNotification($ctx = [])
     {
         if (empty($ctx['email']) || empty($ctx['message'])) {
             return;
         }
 
-        $email_res = $this->sendEmail($ctx['email'], $ctx['message']);
-        
-        if ($email_res->isError()) {
-            // Log error but don't fail - message is saved
-            error_log('Contact form email failed: ' . $email_res->msg);
+        $send_notification = Dj_App_Hooks::applyFilter('app.plugin.contact.send_notification', true, $ctx);
+
+        if (Dj_App_Util::isDisabled($send_notification)) {
+            return;
         }
+
+        $email_res_obj = $this->sendEmail($ctx['email'], $ctx['message']);
+
+        if ($email_res_obj->isError()) {
+            // Log error but don't fail - message is saved
+            error_log('Contact form email failed: ' . $email_res_obj->msg);
+        }
+
+        $handled_ctx = $ctx;
+        $handled_ctx['res_obj'] = $email_res_obj;
+
+        Dj_App_Hooks::doAction('app.plugin.contact.notification_handled', $handled_ctx);
     }
 
     /**
@@ -401,11 +475,33 @@ class Djebel_Plugin_Contact
                 'message' => $message,
             ];
 
-            $to_email = Dj_App_Hooks::applyFilter('app.plugin.contact.to_email', $to_email, $ctx);
-            $from_email_cfg = Dj_App_Hooks::applyFilter('app.plugin.contact.from_email', $from_email_cfg, $ctx);
-            $from_name = Dj_App_Hooks::applyFilter('app.plugin.contact.from_name', $from_name, $ctx);
-            $reply_to_email = Dj_App_Hooks::applyFilter('app.plugin.contact.reply_to', $reply_to_email, $ctx);
-            
+            // What a listener returns is used only when it is an address, or for the two optional
+            // fields a text; anything else keeps the plugin's own value
+            $filtered_to_email = Dj_App_Hooks::applyFilter('app.plugin.contact.to_email', $to_email, $ctx);
+
+            if (Dj_App_String_Util::isEmail($filtered_to_email)) {
+                $to_email = $filtered_to_email;
+            }
+
+            $filtered_from_email = Dj_App_Hooks::applyFilter('app.plugin.contact.from_email', $from_email_cfg, $ctx);
+
+            if (Dj_App_String_Util::isEmail($filtered_from_email)) {
+                $from_email_cfg = $filtered_from_email;
+            }
+
+            $filtered_from_name = Dj_App_Hooks::applyFilter('app.plugin.contact.from_name', $from_name, $ctx);
+
+            if (is_string($filtered_from_name)) {
+                $from_name = $filtered_from_name;
+            }
+
+            // An empty one is kept: it means no Reply-To
+            $filtered_reply_to = Dj_App_Hooks::applyFilter('app.plugin.contact.reply_to', $reply_to_email, $ctx);
+
+            if (is_string($filtered_reply_to)) {
+                $reply_to_email = $filtered_reply_to;
+            }
+
             // Basic configuration
             if (!empty($smtp_host) && $smtp_host != 'localhost') {
                 $mailer->isSMTP();
@@ -433,7 +529,12 @@ class Djebel_Plugin_Contact
                 'message' => $message,
             ];
 
-            $mailer = Dj_App_Hooks::applyFilter('app.plugin.contact.mailer', $mailer, $mailer_ctx);
+            $filtered_mailer = Dj_App_Hooks::applyFilter('app.plugin.contact.mailer', $mailer, $mailer_ctx);
+
+            // A forgotten return would leave send() to run on null, an error no catch here stops
+            if ($filtered_mailer instanceof \PHPMailer\PHPMailer\PHPMailer) {
+                $mailer = $filtered_mailer;
+            }
 
             $send_result = $mailer->send();
 
