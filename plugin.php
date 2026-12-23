@@ -7,7 +7,7 @@ version: 1.0.0
 load_priority:20
 tags: contact, contact form
 stable_version: 1.0.0
-min_php_ver: 5.6
+min_php_ver: 7.4
 min_dj_app_ver: 1.0.0
 tested_with_dj_app_ver: 1.0.0
 author_name: Svetoslav Marinov (Slavi)
@@ -39,6 +39,10 @@ class Djebel_Plugin_Contact
         'marker_value' => 'name',
     ];
 
+    const MAILER_LIB_ID = 'djebel-core-lib-mailer';
+
+    const EMAIL_PRIORITY = 1000;
+
     public static function getInstance()
     {
         static $instance = null;
@@ -61,8 +65,9 @@ class Djebel_Plugin_Contact
         // Add honeypot validation via hook
         Dj_App_Hooks::addAction('app.plugin.contact.validate_data', [ $this, 'validateHoneypot' ]);
 
-        // Add email sending after successful submission
-        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'sendEmailNotification' ]);
+        // Add email sending after successful submission. Late, because a failed email throws, which
+        // stops the listeners after it: whatever stores the message has to run first.
+        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [ $this, 'sendEmailNotification' ], self::EMAIL_PRIORITY);
     }
 
     /**
@@ -406,8 +411,10 @@ class Djebel_Plugin_Contact
      * first, with the message's $ctx: an off word (0, false, 'no', 'off') skips the email, for a site
      * that only stores its messages; a forgotten return still sends it. The
      * app.plugin.contact.notification_handled action then gets the same $ctx with the send's result
-     * as res_obj, whether the email went out or not.
+     * as res_obj, whether the email went out or not. A failed email is logged under the request's id
+     * and then thrown, so the visitor reads that the message was not sent, with that id.
      * @param array $ctx email, message, data
+     * @throws Dj_App_Exception
      */
     public function sendEmailNotification($ctx = [])
     {
@@ -423,48 +430,75 @@ class Djebel_Plugin_Contact
 
         $email_res_obj = $this->sendEmail($ctx['email'], $ctx['message']);
 
-        if ($email_res_obj->isError()) {
-            // Log error but don't fail - message is saved
-            error_log('Contact form email failed: ' . $email_res_obj->msg);
+        $is_email_failed = $email_res_obj->isError();
+
+        if ($is_email_failed) {
+            $log_data = [
+                'msg' => $email_res_obj->msg,
+                'code' => $email_res_obj->code,
+                'attempts' => $email_res_obj->attempts,
+            ];
+
+            Dj_App_Log::error($log_data, __METHOD__);
         }
 
         $handled_ctx = $ctx;
         $handled_ctx['res_obj'] = $email_res_obj;
 
         Dj_App_Hooks::doAction('app.plugin.contact.notification_handled', $handled_ctx);
+
+        if ($is_email_failed) {
+            // The log stamps every line with this id, so the visitor's ref leads to the reason
+            $req_id = Dj_App_Util::reqId();
+
+            $exc_data = [
+                'code' => 'app.plugin.contact.email_not_sent',
+            ];
+
+            throw new Dj_App_Exception("Your message could not be sent. Please try again in a few minutes. (ref: {$req_id})", $exc_data);
+        }
     }
 
     /**
-     * Send email using PHPMailer
-     * @param string $from_email
+     * Sends the owner's email through the mailer lib, which tries the site's mail providers in turn.
+     * @param string $from_email the visitor's address, which a reply goes to
      * @param string $message
-     * @return Dj_App_Result
+     * @return Dj_App_Result attempts: one entry per provider tried, its msg for the log only
      */
     public function sendEmail($from_email, $message)
     {
         $res_obj = new Dj_App_Result();
+        $res_obj->attempts = [];
 
         try {
-            // Loaded here, not in init(): init() runs on every request, but PHPMailer is
+            // Loaded here, not in init(): init() runs on every request, but the mailer is
             // only needed by the rare request that actually sends.
-            require_once __DIR__ . '/vendor/autoload.php';
+            if (class_exists('Dj_App_Core_Lib_Mailer')) {
+                $is_mailer_loaded = true;
+            } elseif (class_exists('Dj_App_Lib')) {
+                $lib_res_obj = Dj_App_Lib::loadLib(self::MAILER_LIB_ID);
+                $is_mailer_loaded = $lib_res_obj->loaded;
+            } else {
+                $is_mailer_loaded = false;
+            }
 
-            $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
+            if (!$is_mailer_loaded) {
+                $exc_data = [
+                    'code' => 'app.plugin.contact.no_mailer_lib',
+                ];
+
+                throw new Dj_App_Exception('The mailer lib is not loaded: add ' . self::MAILER_LIB_ID . ' and set [app] load_lib_loader = 1', $exc_data);
+            }
 
             $options_obj = Dj_App_Options::getInstance();
 
             // The site sets these in its [plugins] section, as djebel-plugin-contact.*
-            $smtp_host = $options_obj->get('plugins.djebel-plugin-contact.smtp_host', 'localhost');
-            $smtp_port = $options_obj->get('plugins.djebel-plugin-contact.smtp_port', 25);
-            $smtp_username = $options_obj->get('plugins.djebel-plugin-contact.smtp_username');
-            $smtp_password = $options_obj->get('plugins.djebel-plugin-contact.smtp_password');
             $to_email = $options_obj->get('plugins.djebel-plugin-contact.to_email', 'admin@localhost');
 
-            // Send FROM our own address (not the visitor's) so SPF/DKIM pass;
-            // fall back to the recipient address when from_email isn't set.
+            // Send FROM our own address (not the visitor's) so SPF/DKIM pass. Empty is fine: the
+            // sender the site set for all its email is then used.
             $from_email_cfg = $options_obj->get('plugins.djebel-plugin-contact.from_email');
-            $from_email_cfg = empty($from_email_cfg) ? $to_email : $from_email_cfg;
-            $from_name = $options_obj->get('plugins.djebel-plugin-contact.from_name', 'Contact Form');
+            $from_name = $options_obj->get('plugins.djebel-plugin-contact.from_name');
 
             // The visitor's address becomes Reply-To so replies reach them
             $reply_to_email = $from_email;
@@ -495,56 +529,38 @@ class Djebel_Plugin_Contact
                 $from_name = $filtered_from_name;
             }
 
-            // An empty one is kept: it means no Reply-To
+            // An empty one is kept: the visitor's address is then left out of Reply-To
             $filtered_reply_to = Dj_App_Hooks::applyFilter('app.plugin.contact.reply_to', $reply_to_email, $ctx);
 
             if (is_string($filtered_reply_to)) {
                 $reply_to_email = $filtered_reply_to;
             }
 
-            // Basic configuration
-            if (!empty($smtp_host) && $smtp_host != 'localhost') {
-                $mailer->isSMTP();
-                $mailer->Host = $smtp_host;
-                $mailer->SMTPAuth = !empty($smtp_username);
-                $mailer->Username = $smtp_username;
-                $mailer->Password = $smtp_password;
-                $mailer->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
-                $mailer->Port = $smtp_port;
-            }
-
-            $mailer->setFrom($from_email_cfg, $from_name);
-            $mailer->addAddress($to_email);
-
-            if (!empty($reply_to_email)) {
-                $mailer->addReplyTo($reply_to_email);
-            }
-            $mailer->isHTML(false);
-            $mailer->Subject = 'New Contact Form Message';
-            $mailer->Body = "New message from: {$from_email}\n\n{$message}";
-
-            // Allow other plugins to modify mailer
-            $mailer_ctx = [
-                'from_email' => $from_email,
-                'message' => $message,
+            // is_html off: the body holds what a visitor typed
+            $mail_params = [
+                'to' => $to_email,
+                'from' => $from_email_cfg,
+                'from_name' => $from_name,
+                'reply_to' => $reply_to_email,
+                'subject' => 'New Contact Form Message',
+                'body' => "New message from: {$from_email}\n\n{$message}",
+                'is_html' => false,
             ];
 
-            $filtered_mailer = Dj_App_Hooks::applyFilter('app.plugin.contact.mailer', $mailer, $mailer_ctx);
+            $mailer_obj = Dj_App_Core_Lib_Mailer::getInstance();
+            $send_res_obj = $mailer_obj->send($mail_params);
 
-            // A forgotten return would leave send() to run on null, an error no catch here stops
-            if ($filtered_mailer instanceof \PHPMailer\PHPMailer\PHPMailer) {
-                $mailer = $filtered_mailer;
-            }
-
-            $send_result = $mailer->send();
-
-            if ($send_result) {
-                $res_obj->status(1);
-            }
-        } catch (\PHPMailer\PHPMailer\Exception $e) {
-            $res_obj->msg = 'Mailer Error: ' . $e->getMessage();
+            $res_obj->status($send_res_obj->status());
+            $res_obj->msg($send_res_obj->msg());
+            $res_obj->code($send_res_obj->code());
+            $res_obj->attempts = $send_res_obj->attempts;
         } catch (Exception $e) {
-            $res_obj->msg = $e->getMessage();
+            $res_obj->msg($e->getMessage());
+
+            if ($e instanceof Dj_App_Exception) {
+                $error_code = $e->getErrorCode();
+                $res_obj->code($error_code);
+            }
         }
 
         return $res_obj;

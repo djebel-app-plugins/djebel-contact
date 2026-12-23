@@ -26,6 +26,28 @@ A link can open the form filled in: `djebel_plugin_contact_email` and `djebel_pl
 /contact?djebel_plugin_contact_message=__DJ_NL____DJ_NL__My+app+1.0.1
 ```
 
+When the email can't be sent, the visitor reads that the message was not sent, with a ref, and the message stays in the form. The reason is in the site's log under that ref.
+
+## Install
+
+The email goes out through the [mailer lib](https://github.com/djebel-app-libs/djebel-core-lib-mailer), so the site needs it too, in its private lib folder:
+
+```bash
+git submodule add https://github.com/djebel-app-libs/djebel-core-lib-mailer.git \
+    .ht_djebel/app/lib/djebel-core-lib-mailer
+```
+
+and the lib loader on, in `.ht_djebel/conf/app.ini`:
+
+```ini
+[app]
+load_lib_loader = 1
+lib.mailer.from_email = mailer@example.com
+lib.mailer.from_name = Example
+```
+
+SMTP servers, a backup one and their passwords are the lib's settings; its readme has them. With none set, the server's own mailer sends.
+
 ## Settings
 
 In the site's `[plugins]` section:
@@ -33,12 +55,10 @@ In the site's `[plugins]` section:
 | Setting | Default | What it does |
 |---------|---------|--------------|
 | `djebel-plugin-contact.to_email` | `admin@localhost` | Who gets the messages |
-| `djebel-plugin-contact.from_email` | `to_email` | The sender's address; use one of the site's own domain, so SPF and DKIM pass |
-| `djebel-plugin-contact.from_name` | `Contact Form` | The sender's name |
-| `djebel-plugin-contact.smtp_host` | `localhost` | An SMTP server; with `localhost` PHP's own mail is used |
-| `djebel-plugin-contact.smtp_port` | `25` | Its port |
-| `djebel-plugin-contact.smtp_username` | none | Its login, when it needs one |
-| `djebel-plugin-contact.smtp_password` | none | Its password |
+| `djebel-plugin-contact.from_email` | the lib's `lib.mailer.from_email` | The sender's address; use one of the site's own domain, so SPF and DKIM pass |
+| `djebel-plugin-contact.from_name` | the lib's `lib.mailer.from_name` | The sender's name |
+
+One of the two sender addresses has to be set, or no email goes out.
 
 The visitor's address becomes the email's Reply-To, so a reply reaches them.
 
@@ -60,5 +80,8 @@ A listener that returns the wrong kind of value, or forgets to return, leaves th
 | `app.plugin.contact.to_email` | filter | the recipient, `$ctx`: `from_email` (the visitor's), `to_email`, `message` | send elsewhere; used only when it is an address |
 | `app.plugin.contact.from_email` | filter | the sender's address, the same `$ctx` | change it; used only when it is an address |
 | `app.plugin.contact.from_name` | filter | the sender's name, the same `$ctx` | change it |
-| `app.plugin.contact.reply_to` | filter | the visitor's address, the same `$ctx` | change it, or return `''` for no Reply-To |
-| `app.plugin.contact.mailer` | filter | the PHPMailer object, `$ctx`: `from_email`, `message` | change the subject, the body or anything else before it is sent |
+| `app.plugin.contact.reply_to` | filter | the visitor's address, the same `$ctx` | change it, or return `''` to leave it out; the lib's `lib.mailer.reply_to` is then used when set |
+
+To change the subject, the body or anything else of the email, listen on the lib's `app.core.lib.mailer.filter.message`.
+
+The owner's email goes out on `message_processed` at priority 1000, and a failed one stops the listeners after it. Code that stores messages registers with a lower number, such as the default, so a message is stored whether or not its email went out.

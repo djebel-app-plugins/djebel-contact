@@ -13,7 +13,8 @@ class Djebel_Plugin_Contact_Test extends TestCase
     private $original_options = [];
     private $last_ctx = [];
     private $to_email_calls = 0;
-    private $mailer_facts = [];
+    private $sent_messages = [];
+    private $heard_actions = [];
 
     protected function setUp(): void
     {
@@ -22,6 +23,9 @@ class Djebel_Plugin_Contact_Test extends TestCase
 
         $options_obj = Dj_App_Options::getInstance();
         $this->original_options = $options_obj->getAll();
+
+        // On for every test, so no email can leave one
+        Dj_App_Hooks::addFilter('app.core.lib.mailer.filter.transports', [$this, 'filterTransportsToRefuse']);
     }
 
     protected function tearDown(): void
@@ -36,6 +40,9 @@ class Djebel_Plugin_Contact_Test extends TestCase
         $req_obj->set('djebel_plugin_contact_email', '');
         $req_obj->set('djebel_plugin_contact_message', '');
         $req_obj->set('first_name_999', '');
+
+        $is_transport_removed = Dj_App_Hooks::removeFilter('app.core.lib.mailer.filter.transports', [$this, 'filterTransportsToRefuse']);
+        $this->assertTrue($is_transport_removed, 'the test transport came off');
     }
 
     /**
@@ -509,39 +516,65 @@ class Djebel_Plugin_Contact_Test extends TestCase
     }
 
     /**
-     * Sends through a server that refuses at once, so no email can leave a test, and notes what the
-     * email was built with.
+     * Puts the host's mailer, which the lib uses when a site sets no provider, in this class's hands.
      */
-    public function filterMailerUnreachableSmtp($mailer, $ctx = [])
+    public function filterTransportsToRefuse($transports)
     {
-        // Port 1 on this machine refuses the connection at once
-        $mailer->isSMTP();
-        $mailer->Host = '127.0.0.1';
-        $mailer->Port = 1;
-        $mailer->SMTPAutoTLS = false;
-        $mailer->Timeout = 2;
+        $transports['mail'] = [$this, 'refuseMessage'];
 
-        $to_addresses = $mailer->getToAddresses();
-        $reply_to_addresses = $mailer->getReplyToAddresses();
+        return $transports;
+    }
 
-        $this->mailer_facts = [
-            'from' => $mailer->From,
-            'from_name' => $mailer->FromName,
-            'to' => array_column($to_addresses, 0),
-            'reply_to' => array_keys($reply_to_addresses),
-        ];
+    public function filterTransportsToTake($transports)
+    {
+        $transports['mail'] = [$this, 'takeMessage'];
 
-        return $mailer;
+        return $transports;
+    }
+
+    public function refuseMessage($ctx = [])
+    {
+        $res_obj = new Dj_App_Result();
+        $res_obj->msg('550 the test server refused it');
+
+        $this->sent_messages[] = $ctx['message'];
+
+        return $res_obj;
+    }
+
+    public function takeMessage($ctx = [])
+    {
+        $res_obj = new Dj_App_Result();
+        $res_obj->status(true);
+
+        $this->sent_messages[] = $ctx['message'];
+
+        return $res_obj;
     }
 
     /**
-     * Gives the plugin real addresses, so a send gets as far as connecting.
+     * Loads the mailer lib from the site this plugin sits in.
+     */
+    private function loadMailerLib()
+    {
+        $lib_dir = dirname(__DIR__, 3) . '/lib';
+
+        $lib_params = [
+            'dir' => $lib_dir,
+        ];
+
+        $lib_res_obj = Dj_App_Lib::loadLib(Djebel_Plugin_Contact::MAILER_LIB_ID, $lib_params);
+        $this->assertTrue($lib_res_obj->loaded, "no mailer lib in {$lib_dir}");
+    }
+
+    /**
+     * Gives the plugin real addresses, so a send gets as far as the transport.
      * @return string the recipient the plugin now reads
      */
     private function setMailOptions()
     {
         $options_obj = Dj_App_Options::getInstance();
-        $mail_options = $options_obj->parseBuffer("[plugins]\ndjebel-plugin-contact.to_email = owner@example.com\ndjebel-plugin-contact.from_email = site@example.com\n");
+        $mail_options = $options_obj->parseBuffer("[plugins]\ndjebel-plugin-contact.to_email = owner@example.com\ndjebel-plugin-contact.from_email = site@example.com\ndjebel-plugin-contact.from_name = Example\n");
         $options_obj->setData($mail_options);
         $to_email = $options_obj->get('plugins.djebel-plugin-contact.to_email');
 
@@ -550,10 +583,11 @@ class Djebel_Plugin_Contact_Test extends TestCase
 
     /**
      * Pins that a site's listener hears how the owner's email went, with the message and the send's
-     * result.
+     * result, before the failure is thrown.
      */
     public function testNotificationHandledCarriesTheSendResult(): void
     {
+        $this->loadMailerLib();
         $to_email = $this->setMailOptions();
         $this->assertSame('owner@example.com', $to_email);
 
@@ -564,29 +598,33 @@ class Djebel_Plugin_Contact_Test extends TestCase
             'message' => 'Hello',
         ];
 
-        Dj_App_Hooks::addFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp']);
+        $error_code = '';
+
         Dj_App_Hooks::addAction('app.plugin.contact.notification_handled', [$this, 'recordCtx']);
 
         try {
             $plugin_obj->sendEmailNotification($message_ctx);
+        } catch (Dj_App_Exception $e) {
+            $error_code = $e->getErrorCode();
         } finally {
-            $is_smtp_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp']);
             $is_record_removed = Dj_App_Hooks::removeAction('app.plugin.contact.notification_handled', [$this, 'recordCtx']);
         }
 
-        $this->assertTrue($is_smtp_removed, 'the mailer listener came off');
         $this->assertTrue($is_record_removed, 'the recording listener came off');
+        $this->assertSame('app.plugin.contact.email_not_sent', $error_code);
         $this->assertSame('visitor@example.com', $this->last_ctx['email']);
         $this->assertInstanceOf(Dj_App_Result::class, $this->last_ctx['res_obj']);
         $this->assertTrue($this->last_ctx['res_obj']->isError(), 'no email can leave a test');
+        $this->assertCount(1, $this->last_ctx['res_obj']->attempts);
     }
 
     /**
-     * Pins that listeners on the email's addresses and on the mailer that forget their return leave the
-     * plugin's own values: the email is built with them and gets as far as connecting.
+     * Pins that listeners on the email's addresses that forget their return leave the plugin's own
+     * values: the email is built with them and gets as far as the transport.
      */
     public function testEmailKeepsItsSettingsWhenListenersForgetTheirReturn(): void
     {
+        $this->loadMailerLib();
         $to_email = $this->setMailOptions();
         $this->assertSame('owner@example.com', $to_email);
 
@@ -597,15 +635,11 @@ class Djebel_Plugin_Contact_Test extends TestCase
             'app.plugin.contact.from_email',
             'app.plugin.contact.from_name',
             'app.plugin.contact.reply_to',
-            'app.plugin.contact.mailer',
         ];
 
         foreach ($forgetful_hooks as $hook_name) {
             Dj_App_Hooks::addFilter($hook_name, [$this, 'filterForgetsReturn']);
         }
-
-        // Runs before the forgetful mailer listener, which keeps its default priority
-        Dj_App_Hooks::addFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp'], 1);
 
         try {
             $email_res_obj = $plugin_obj->sendEmail('visitor@example.com', 'Hello');
@@ -615,20 +649,207 @@ class Djebel_Plugin_Contact_Test extends TestCase
             foreach ($forgetful_hooks as $hook_name) {
                 $removed_hooks[$hook_name] = Dj_App_Hooks::removeFilter($hook_name, [$this, 'filterForgetsReturn']);
             }
-
-            $is_smtp_removed = Dj_App_Hooks::removeFilter('app.plugin.contact.mailer', [$this, 'filterMailerUnreachableSmtp'], 1);
         }
 
         foreach ($removed_hooks as $hook_name => $is_removed) {
             $this->assertTrue($is_removed, "the listener on {$hook_name} came off");
         }
 
-        $this->assertTrue($is_smtp_removed, 'the mailer listener came off');
         $this->assertTrue($email_res_obj->isError(), 'no email can leave a test');
-        $this->assertStringContainsString('SMTP', $email_res_obj->msg);
-        $this->assertSame('site@example.com', $this->mailer_facts['from']);
-        $this->assertSame('Contact Form', $this->mailer_facts['from_name']);
-        $this->assertSame([ 'owner@example.com', ], $this->mailer_facts['to']);
-        $this->assertSame([ 'visitor@example.com', ], $this->mailer_facts['reply_to']);
+        $this->assertCount(1, $this->sent_messages);
+
+        $sent_message = $this->sent_messages[0];
+        $to_addresses = array_column($sent_message['to'], 'email');
+
+        $this->assertSame([ 'owner@example.com', ], $to_addresses);
+        $this->assertSame('site@example.com', $sent_message['from']);
+        $this->assertSame('Example', $sent_message['from_name']);
+        $this->assertSame('visitor@example.com', $sent_message['reply_to']);
+    }
+
+    /**
+     * Pins that a site that sets no sender for the form leaves the email's sender to the mailer lib,
+     * whose own setting an address passed here would hide.
+     */
+    public function testSenderIsLeftToTheLibWhenTheFormSetsNone(): void
+    {
+        $this->loadMailerLib();
+
+        $options_obj = Dj_App_Options::getInstance();
+        $mail_options = $options_obj->parseBuffer("[plugins]\ndjebel-plugin-contact.to_email = owner@example.com\n");
+        $options_obj->setData($mail_options);
+
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+        $email_res_obj = $plugin_obj->sendEmail('visitor@example.com', 'Hello');
+
+        $this->assertTrue($email_res_obj->isError(), 'no email can leave a test');
+        $this->assertCount(1, $this->sent_messages);
+        $this->assertEmpty($this->sent_messages[0]['from']);
+        $this->assertEmpty($this->sent_messages[0]['from_name']);
+    }
+
+    /**
+     * Posts the form with the plugin's own listeners on, as a site runs it.
+     * @param array $params message, email
+     * @return string the form's HTML
+     */
+    private function submitForm($params = [])
+    {
+        $params['request_method'] = 'POST';
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+        $plugin_obj->init();
+
+        // Registered after the plugin's own, at the default priority, as a plugin that stores messages is
+        Dj_App_Hooks::addAction('app.plugin.contact.message_processed', [$this, 'recordStored']);
+        Dj_App_Hooks::addAction('app.plugin.contact.notification_handled', [$this, 'recordHandled']);
+
+        try {
+            $form_html = $this->renderForm($params);
+        } finally {
+            $removed = [];
+            $removed[] = Dj_App_Hooks::removeAction('app.plugin.contact.form_start', [$plugin_obj, 'renderHoneypot']);
+            $removed[] = Dj_App_Hooks::removeAction('app.plugin.contact.validate_data', [$plugin_obj, 'validateHoneypot']);
+            $removed[] = Dj_App_Hooks::removeAction('app.plugin.contact.message_processed', [$plugin_obj, 'sendEmailNotification'], Djebel_Plugin_Contact::EMAIL_PRIORITY);
+            $removed[] = Dj_App_Hooks::removeAction('app.plugin.contact.message_processed', [$this, 'recordStored']);
+            $removed[] = Dj_App_Hooks::removeAction('app.plugin.contact.notification_handled', [$this, 'recordHandled']);
+        }
+
+        $this->assertNotContains(false, $removed, 'every listener came off');
+
+        return $form_html;
+    }
+
+    public function recordStored($ctx = [])
+    {
+        $this->heard_actions[] = 'stored';
+    }
+
+    public function recordHandled($ctx = [])
+    {
+        $this->heard_actions[] = 'handled';
+    }
+
+    /**
+     * Pins that a visitor whose message could not be emailed is told so, with the ref the reason is
+     * logged under and never the reason itself, and gets the message back in the form; and that a
+     * plugin that stores messages has stored it by then.
+     */
+    public function testVisitorIsToldWhenTheEmailFailed(): void
+    {
+        $this->loadMailerLib();
+        $this->setMailOptions();
+
+        // An id of its own, so only this test's log lines are looked at
+        $old_req_id = Dj_App_Util::reqId();
+        $req_id = Dj_App_Util::generateHash(__METHOD__ . microtime(true));
+        $req_id = Dj_App_Util::reqId($req_id);
+
+        $message_params = [
+            'message' => 'Hello from the form',
+            'email' => 'visitor@example.com',
+        ];
+
+        try {
+            $form_html = $this->submitForm($message_params);
+        } finally {
+            Dj_App_Util::reqId($old_req_id);
+        }
+
+        $this->assertStringContainsString('Your message could not be sent.', $form_html);
+        $this->assertStringContainsString("(ref: {$req_id})", $form_html);
+        $this->assertStringNotContainsString('Message sent successfully!', $form_html);
+        $this->assertStringNotContainsString('550 the test server', $form_html);
+        $this->assertStringContainsString('value="visitor@example.com"', $form_html);
+        $this->assertStringContainsString('Hello from the form', $form_html);
+        $this->assertSame([ 'stored', 'handled', ], $this->heard_actions);
+
+        $log_file = Dj_App_Log::file();
+        $log_lines = file($log_file);
+        $this->assertNotEmpty($log_lines, "nothing in the log {$log_file}");
+
+        $ref_lines = preg_grep("#{$req_id}#", $log_lines);
+        $ref_log = implode('', $ref_lines);
+        $this->assertStringContainsString('550 the test server refused it', $ref_log);
+    }
+
+    /**
+     * Pins that a message the mailer took is reported sent, and that it goes out as plain text: a
+     * visitor's markup must not turn into a web page in the owner's inbox.
+     */
+    public function testVisitorIsToldWhenTheEmailWent(): void
+    {
+        $this->loadMailerLib();
+        $this->setMailOptions();
+
+        $message_params = [
+            'message' => '<b>Hello</b> from the form',
+            'email' => 'visitor@example.com',
+        ];
+
+        // After the refusing one, so this one's transport is used
+        Dj_App_Hooks::addFilter('app.core.lib.mailer.filter.transports', [$this, 'filterTransportsToTake'], 1000);
+
+        try {
+            $form_html = $this->submitForm($message_params);
+        } finally {
+            $is_removed = Dj_App_Hooks::removeFilter('app.core.lib.mailer.filter.transports', [$this, 'filterTransportsToTake'], 1000);
+        }
+
+        $this->assertTrue($is_removed, 'the taking transport came off');
+        $this->assertStringContainsString('Message sent successfully!', $form_html);
+        $this->assertStringNotContainsString('visitor@example.com', $form_html);
+        $this->assertCount(1, $this->sent_messages);
+        $this->assertFalse($this->sent_messages[0]['is_html']);
+        $this->assertStringContainsString('<b>Hello</b> from the form', $this->sent_messages[0]['body']);
+    }
+
+    /**
+     * Pins that a bot reads that its message was sent also while no email can go out, and that
+     * nothing is stored or emailed for it.
+     */
+    public function testBotReadsSuccessWhileTheMailerIsDown(): void
+    {
+        $this->loadMailerLib();
+        $this->setMailOptions();
+
+        $req_obj = Dj_App_Request::getInstance();
+        $req_obj->set('first_name_999', 'bot');
+
+        $message_params = [
+            'message' => 'Hello from a bot',
+            'email' => 'visitor@example.com',
+        ];
+
+        $form_html = $this->submitForm($message_params);
+
+        $this->assertStringContainsString('Message sent successfully!', $form_html);
+        $this->assertEmpty($this->sent_messages);
+        $this->assertEmpty($this->heard_actions);
+    }
+
+    /**
+     * Pins that a site without the mailer lib tells the visitor the message was not sent, rather than
+     * stopping the page. A process of its own, since a class that was loaded stays loaded.
+     */
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    public function testVisitorIsToldWhenTheMailerLibIsMissing(): void
+    {
+        $this->setMailOptions();
+
+        $message_params = [
+            'message' => 'Hello from the form',
+            'email' => 'visitor@example.com',
+        ];
+
+        $form_html = $this->submitForm($message_params);
+
+        $this->assertFalse(class_exists('Dj_App_Core_Lib_Mailer'), 'the lib must be missing here');
+        $this->assertStringContainsString('Your message could not be sent.', $form_html);
+        $this->assertStringContainsString('Hello from the form', $form_html);
+        $this->assertSame([ 'stored', 'handled', ], $this->heard_actions);
+
+        $plugin_obj = Djebel_Plugin_Contact::getInstance();
+        $email_res_obj = $plugin_obj->sendEmail('visitor@example.com', 'Hello');
+        $this->assertSame('app.plugin.contact.no_mailer_lib', $email_res_obj->code);
     }
 }
