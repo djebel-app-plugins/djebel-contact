@@ -1,20 +1,9 @@
 <?php
 /*
 dj_plugin_name: Djebel Contact
-dj_plugin_uri: https://djebel.com/plugins/djebel-contact
 dj_description: Contact form plugin
 dj_version: 1.0.0
-dj_load_priority: 20
-dj_tags: contact, contact form
-dj_stable_version: 1.0.0
-dj_min_php_ver: 7.4
-dj_min_dj_app_ver: 1.0.0
-dj_tested_with_dj_app_ver: 1.0.0
-dj_author_name: Svetoslav Marinov (Slavi)
-dj_company_name: Orbisius
-dj_author_uri: https://orbisius.com
-dj_text_domain: djebel-plugin-contact
-dj_license: gpl2
+dj_license: GPL-2.0-or-later
 dj_requires_lib: djebel-core-lib-mailer
 */
 
